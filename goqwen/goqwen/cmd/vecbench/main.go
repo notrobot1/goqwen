@@ -23,7 +23,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/notrobot1/goqwen/goqwen/vec"
+	"github.com/notrobot1/goqwen/goqwen/goqwen/vec"
 )
 
 type result struct {

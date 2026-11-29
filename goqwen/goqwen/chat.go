@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/notrobot1/goqwen/goqwen/internal/llamacpp"
-	"github.com/notrobot1/goqwen/goqwen/internal/nn"
+	"github.com/notrobot1/goqwen/goqwen/goqwen/internal/llamacpp"
+	"github.com/notrobot1/goqwen/goqwen/goqwen/internal/nn"
 )
 
 // ErrContextOverflow возвращается, когда промпт не помещается в окно

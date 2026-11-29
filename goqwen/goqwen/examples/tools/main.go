@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"log"
 
-	"goqwen"
+	"github.com/notrobot1/goqwen/goqwen/goqwen"
 )
 
 type weatherArgs struct {
