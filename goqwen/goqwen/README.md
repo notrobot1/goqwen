@@ -115,12 +115,12 @@ docVec, _ := model.Embed(ctx, "Go — компилируемый статиче�
 queryVec, _ := model.Embed(ctx, "Instruct: Retrieve relevant passages\nQuery: язык программирования Go")
 
 // Оба вектора L2-нормированы → косинусное сходство = скалярное произведение.
-score := cosineSim(queryVec, docVec)
+score := dot(queryVec, docVec)
 fmt.Printf("сходство: %.4f\n", score)
 ```
 
 ```go
-func cosineSim(a, b []float32) float32 {
+func dot(a, b []float32) float32 {
     var s float32
     for i := range a {
         s += a[i] * b[i]
@@ -150,6 +150,228 @@ Qwen3-Embedding обучена с инструкциями для запросо
 | `Qwen3Embd_8B` | ~5.0 ГБ | 4096 | максимальное качество |
 
 Размерность вектора можно узнать из `model.Info().Dim` после загрузки.
+
+### Пример: семантический поиск и RAG
+
+Полный пример — индексирование корпуса, поиск ближайших соседей, генерация ответа по найденным фрагментам.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"math"
+	"sort"
+	"strings"
+
+	"goqwen"
+)
+
+// --- Типы ---
+
+type Doc struct {
+	Text string
+	Vec  []float32
+}
+
+type SearchResult struct {
+	Doc   Doc
+	Score float32
+}
+
+// --- Индексирование ---
+
+// embedDocs возвращает срез Doc с заполненными векторами.
+// Документы передаются как есть — без инструкции.
+func embedDocs(ctx context.Context, emb *goqwen.Model, texts []string) ([]Doc, error) {
+	docs := make([]Doc, len(texts))
+	for i, t := range texts {
+		v, err := emb.Embed(ctx, t)
+		if err != nil {
+			return nil, fmt.Errorf("doc[%d]: %w", i, err)
+		}
+		docs[i] = Doc{Text: t, Vec: v}
+	}
+	return docs, nil
+}
+
+// --- Поиск ---
+
+// search возвращает k ближайших документов для запроса.
+// Запрос оборачивается инструкцией, рекомендованной Qwen3-Embedding.
+func search(ctx context.Context, emb *goqwen.Model, docs []Doc, query string, k int) ([]SearchResult, error) {
+	qVec, err := emb.Embed(ctx, "Instruct: Retrieve relevant passages to answer the question\nQuery: "+query)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]SearchResult, len(docs))
+	for i, d := range docs {
+		results[i] = SearchResult{Doc: d, Score: dot(qVec, d.Vec)}
+	}
+	sort.Slice(results, func(i, j int) bool { return results[i].Score > results[j].Score })
+
+	if k > len(results) {
+		k = len(results)
+	}
+	return results[:k], nil
+}
+
+// --- RAG ---
+
+// ask находит релевантные фрагменты и отвечает на вопрос с их помощью.
+func ask(ctx context.Context, emb, chat *goqwen.Model, docs []Doc, question string) (string, error) {
+	hits, err := search(ctx, emb, docs, question, 3)
+	if err != nil {
+		return "", err
+	}
+
+	var sb strings.Builder
+	sb.WriteString("Используй только эти фрагменты:\n\n")
+	for i, h := range hits {
+		fmt.Fprintf(&sb, "[%d] %s\n\n", i+1, h.Doc.Text)
+	}
+	sb.WriteString("Вопрос: ")
+	sb.WriteString(question)
+
+	c := chat.NewChat(&goqwen.ChatOptions{
+		System: "Отвечай точно и кратко, опираясь только на предоставленные фрагменты.",
+	})
+	resp, err := c.Send(ctx, sb.String())
+	if err != nil {
+		return "", err
+	}
+	return resp.Content, nil
+}
+
+// --- Вспомогательные функции ---
+
+func dot(a, b []float32) float32 {
+	var s float32
+	for i := range a {
+		s += a[i] * b[i]
+	}
+	return s
+}
+
+func l2(v []float32) float64 {
+	var s float64
+	for _, x := range v {
+		s += float64(x) * float64(x)
+	}
+	return math.Sqrt(s)
+}
+
+// --- main ---
+
+func main() {
+	ctx := context.Background()
+
+	// Загружаем embedding-модель.
+	embPath, err := goqwen.Models.Download(ctx, goqwen.Qwen3Embd_4B, goqwen.Q4KM, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	embModel, err := goqwen.Load(embPath, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer embModel.Close()
+
+	// Загружаем генеративную модель для ответа.
+	chatPath, err := goqwen.Models.Download(ctx, goqwen.Qwen3_4B, goqwen.Q4KM, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	chatModel, err := goqwen.Load(chatPath, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer chatModel.Close()
+
+	// Корпус документов.
+	corpus := []string{
+		"Go — компилируемый статически типизированный язык программирования, разработанный в Google в 2007 году.",
+		"Горутины — легковесные потоки выполнения Go; планировщик мультиплексирует их по OS-потокам.",
+		"Интерфейсы в Go реализуются неявно: достаточно того, что тип содержит все нужные методы.",
+		"Пакет sync предоставляет примитивы синхронизации: Mutex, RWMutex, WaitGroup, Once.",
+		"Go компилируется в один статический бинарник без внешних зависимостей в рантайме.",
+		"Каналы — основной способ передачи данных между горутинами; select позволяет ждать сразу несколько каналов.",
+		"Дженерики появились в Go 1.18 и позволяют писать типобезопасный код с параметрами типов.",
+		"Инструмент go test встроен в язык и поддерживает юнит-тесты, бенчмарки и фаззинг.",
+	}
+
+	// Индексируем корпус.
+	fmt.Println("индексирование...")
+	docs, err := embedDocs(ctx, embModel, corpus)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("проиндексировано %d документов, размерность вектора: %d\n\n",
+		len(docs), embModel.Info().Dim)
+
+	// Семантический поиск.
+	question := "как общаются горутины?"
+	hits, err := search(ctx, embModel, docs, question, 3)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Printf("запрос: %q\n", question)
+	fmt.Println("топ-3 результата:")
+	for i, h := range hits {
+		fmt.Printf("  %d. [%.4f] %s\n", i+1, h.Score, h.Doc.Text)
+	}
+	fmt.Println()
+
+	// RAG: генерация ответа по найденным фрагментам.
+	fmt.Printf("генерация ответа...\n")
+	answer, err := ask(ctx, embModel, chatModel, docs, question)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("ответ:", answer)
+
+	// Пример: сравнение семантической близости двух предложений.
+	fmt.Println()
+	pairs := [][2]string{
+		{"горутины в Go", "легковесные потоки"},
+		{"горутины в Go", "синтаксис Python"},
+		{"интерфейсы Go", "duck typing"},
+	}
+	fmt.Println("семантическое сходство пар:")
+	for _, p := range pairs {
+		a, _ := embModel.Embed(ctx, p[0])
+		b, _ := embModel.Embed(ctx, p[1])
+		fmt.Printf("  %.4f  %q  ↔  %q\n", dot(a, b), p[0], p[1])
+	}
+}
+```
+
+**Вывод программы** (пример):
+
+```
+индексирование...
+проиндексировано 8 документов, размерность вектора: 2560
+
+запрос: "как общаются горутины?"
+топ-3 результата:
+  1. [0.8241] Каналы — основной способ передачи данных между горутинами; select позволяет ждать сразу несколько каналов.
+  2. [0.7318] Горутины — легковесные потоки выполнения Go; планировщик мультиплексирует их по OS-потокам.
+  3. [0.6102] Пакет sync предоставляет примитивы синхронизации: Mutex, RWMutex, WaitGroup, Once.
+
+генерация ответа...
+ответ: Горутины общаются через каналы. Оператор select позволяет ждать данных сразу из нескольких каналов одновременно.
+
+семантическое сходство пар:
+  0.8714  "горутины в Go"  ↔  "легковесные потоки"
+  0.3201  "горутины в Go"  ↔  "синтаксис Python"
+  0.7956  "интерфейсы Go"  ↔  "duck typing"
+```
+
+> **Масштабирование.** Для продакшн-корпусов сохраняйте эмбеддинги на диск (например, `encoding/gob` или `encoding/json`) и используйте приближённый поиск ближайших соседей (HNSW, IVF). Пример выше делает линейный перебор — он подходит для тысяч документов, но медленно работает на миллионах.
 
 ## Настройки
 
