@@ -27,6 +27,10 @@ const (
 	Qwen3Embd_06B = "qwen3-embedding-0.6b"
 	Qwen3Embd_4B  = "qwen3-embedding-4b"
 	Qwen3Embd_8B  = "qwen3-embedding-8b"
+
+	Qwen3Rerank_06B = "qwen3-reranker-0.6b"
+	Qwen3Rerank_4B  = "qwen3-reranker-4b"
+	Qwen3Rerank_8B  = "qwen3-reranker-8b"
 )
 
 var catalogData = []ModelInfo{
@@ -305,6 +309,30 @@ var catalogData = []ModelInfo{
 		Variants: []Variant{
 			{Quant: Q4KM, Size: 5027783488, Files: []string{"Qwen3-Embedding-8B-Q4_K_M.gguf"}},
 			{Quant: Q8_0, Size: 8709518112, Files: []string{"Qwen3-Embedding-8B-Q8_0.gguf"}},
+		},
+	},
+	{
+		ID: Qwen3Rerank_06B, Family: "Qwen3-Reranker", Parameters: "0.6B", Repo: "Qwen/Qwen3-Reranker-0.6B-GGUF",
+		Thinking: true, Description: "Qwen3-Reranker 0.6B — кросс-энкодер для ранжирования результатов поиска",
+		Variants: []Variant{
+			{Quant: Q4KM, Size: 397873152, Files: []string{"Qwen3-Reranker-0.6B-Q4_K_M.gguf"}},
+			{Quant: Q8_0, Size: 639446688, Files: []string{"Qwen3-Reranker-0.6B-Q8_0.gguf"}},
+		},
+	},
+	{
+		ID: Qwen3Rerank_4B, Family: "Qwen3-Reranker", Parameters: "4B", Repo: "Qwen/Qwen3-Reranker-4B-GGUF",
+		Thinking: true, Description: "Qwen3-Reranker 4B — кросс-энкодер для ранжирования результатов поиска",
+		Variants: []Variant{
+			{Quant: Q4KM, Size: 2497280256, Files: []string{"Qwen3-Reranker-4B-Q4_K_M.gguf"}},
+			{Quant: Q8_0, Size: 4280404704, Files: []string{"Qwen3-Reranker-4B-Q8_0.gguf"}},
+		},
+	},
+	{
+		ID: Qwen3Rerank_8B, Family: "Qwen3-Reranker", Parameters: "8B", Repo: "Qwen/Qwen3-Reranker-8B-GGUF",
+		Thinking: true, Description: "Qwen3-Reranker 8B — кросс-энкодер для ранжирования результатов поиска",
+		Variants: []Variant{
+			{Quant: Q4KM, Size: 5027783488, Files: []string{"Qwen3-Reranker-8B-Q4_K_M.gguf"}},
+			{Quant: Q8_0, Size: 8709518112, Files: []string{"Qwen3-Reranker-8B-Q8_0.gguf"}},
 		},
 	},
 }

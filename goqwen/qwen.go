@@ -235,6 +235,65 @@ func (m *Model) Embed(ctx context.Context, text string) ([]float32, error) {
 	return emb, nil
 }
 
+// rerankSystemPrompt — системный промпт Qwen3-Reranker (официальный).
+const rerankSystemPrompt = "Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\"."
+
+// Rerank оценивает релевантность документа запросу и возвращает оценку [0, 1]:
+// ближе к 1 — документ отвечает на запрос, ближе к 0 — не отвечает.
+//
+// Метод рассчитан на модели Qwen3-Reranker. task описывает задачу поиска;
+// если пустая строка — используется стандартная для семантического поиска.
+//
+//	score, _ := reranker.Rerank(ctx, "", query, doc)
+//	if score > 0.5 { /* релевантен */ }
+func (m *Model) Rerank(ctx context.Context, task, query, document string) (float32, error) {
+	if task == "" {
+		task = "Given a web search query, retrieve relevant passages that answer the query"
+	}
+
+	// Формируем промпт по официальному шаблону Qwen3-Reranker.
+	var b promptBuilder
+	b.ctl("<|im_start|>system\n")
+	b.text(rerankSystemPrompt)
+	b.ctl("<|im_end|>\n<|im_start|>user\n")
+	b.text("<Instruct>: " + task + "\n<Query>: " + query + "\n<Document>: " + document)
+	b.ctl("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n")
+
+	tokens := m.encode(b.segs)
+	if len(tokens) == 0 {
+		return 0, errors.New("goqwen: rerank: пустой промпт")
+	}
+	if len(tokens) >= m.ctx {
+		return 0, ErrContextOverflow
+	}
+
+	state := m.net.NewState(m.ctx)
+	for _, tok := range tokens[:len(tokens)-1] {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		default:
+		}
+		if _, err := state.Eval(tok, false); err != nil {
+			return 0, fmt.Errorf("goqwen: rerank: %w", err)
+		}
+	}
+
+	logits, err := state.Eval(tokens[len(tokens)-1], true)
+	if err != nil {
+		return 0, fmt.Errorf("goqwen: rerank: %w", err)
+	}
+
+	// Счёт = sigmoid(logit("yes") − logit("no")).
+	yesID, hasYes := m.tok.ID("yes")
+	noID, hasNo := m.tok.ID("no")
+	if !hasYes || !hasNo {
+		return 0, errors.New("goqwen: rerank: токены \"yes\"/\"no\" не найдены в словаре — модель не является Qwen3-Reranker")
+	}
+	score := float32(1 / (1 + math.Exp(-float64(logits[yesID]-logits[noID]))))
+	return score, nil
+}
+
 func l2Normalize(v []float32) {
 	var sum float64
 	for _, x := range v {

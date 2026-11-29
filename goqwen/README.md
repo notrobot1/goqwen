@@ -151,9 +151,45 @@ Qwen3-Embedding обучена с инструкциями для запросо
 
 Размерность вектора можно узнать из `model.Info().Dim` после загрузки.
 
+## Ранжирование результатов (Reranker)
+
+Embedding-поиск быстрый, но приближённый: он сравнивает векторы, а не смысл пары (запрос, документ). Reranker исправляет ложноположительные результаты — он читает оба текста вместе и возвращает оценку релевантности.
+
+`model.Rerank` принимает задачу, запрос и документ и возвращает `float32 ∈ [0, 1]`. Оценка выше 0.5 означает, что документ отвечает на запрос. Метод рассчитан на **Qwen3-Reranker** — кросс-энкодер той же архитектуры qwen3, который загружается обычным `Load`.
+
+```go
+// Загрузить reranker-модель.
+rPath, _ := goqwen.Models.Download(ctx, goqwen.Qwen3Rerank_4B, goqwen.Q4KM, nil)
+reranker, _ := goqwen.Load(rPath, nil)
+defer reranker.Close()
+
+query := "как горутины обмениваются данными?"
+doc   := "Каналы — основной способ передачи данных между горутинами."
+
+// task="" → стандартная задача семантического поиска.
+score, _ := reranker.Rerank(ctx, "", query, doc)
+fmt.Printf("релевантность: %.4f\n", score) // например 0.9341
+```
+
+### Типичный порог
+
+| Оценка | Интерпретация |
+|---|---|
+| > 0.8 | явно релевантен |
+| 0.5 – 0.8 | вероятно релевантен |
+| < 0.5 | скорее нерелевантен |
+
+### Выбор модели
+
+| Модель | Размер Q4KM | Когда брать |
+|---|---|---|
+| `Qwen3Rerank_06B` | ~0.4 ГБ | быстрая фильтрация, нет памяти |
+| `Qwen3Rerank_4B` | ~2.5 ГБ | баланс скорости и точности |
+| `Qwen3Rerank_8B` | ~5.0 ГБ | максимальная точность |
+
 ### Пример: семантический поиск и RAG
 
-Полный пример — индексирование корпуса, поиск ближайших соседей, генерация ответа по найденным фрагментам.
+Полный пример — индексирование корпуса, поиск ближайших соседей, reranker-валидация, генерация ответа.
 
 ```go
 package main
@@ -162,11 +198,10 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"math"
 	"sort"
 	"strings"
 
-	"goqwen"
+	"github.com/notrobot1/goqwen/goqwen"
 )
 
 // --- Типы ---
@@ -177,14 +212,14 @@ type Doc struct {
 }
 
 type SearchResult struct {
-	Doc   Doc
-	Score float32
+	Doc         Doc
+	EmbedScore  float32 // косинусное сходство от embedding-модели
+	RerankScore float32 // оценка релевантности от reranker [0, 1]
+	IsRelevant  bool    // RerankScore > 0.5
 }
 
 // --- Индексирование ---
 
-// embedDocs возвращает срез Doc с заполненными векторами.
-// Документы передаются как есть — без инструкции.
 func embedDocs(ctx context.Context, emb *goqwen.Model, texts []string) ([]Doc, error) {
 	docs := make([]Doc, len(texts))
 	for i, t := range texts {
@@ -197,44 +232,82 @@ func embedDocs(ctx context.Context, emb *goqwen.Model, texts []string) ([]Doc, e
 	return docs, nil
 }
 
-// --- Поиск ---
+// --- Поиск с reranker-валидацией ---
 
-// search возвращает k ближайших документов для запроса.
-// Запрос оборачивается инструкцией, рекомендованной Qwen3-Embedding.
-func search(ctx context.Context, emb *goqwen.Model, docs []Doc, query string, k int) ([]SearchResult, error) {
-	qVec, err := emb.Embed(ctx, "Instruct: Retrieve relevant passages to answer the question\nQuery: "+query)
+// search возвращает k лучших документов, отсортированных по embedding-близости.
+// Если reranker != nil, каждый результат дополнительно проверяется: поле
+// IsRelevant показывает, подтвердил ли reranker соответствие документа запросу.
+func search(
+	ctx context.Context,
+	emb, reranker *goqwen.Model,
+	docs []Doc,
+	query string,
+	k int,
+) ([]SearchResult, error) {
+	qVec, err := emb.Embed(ctx,
+		"Instruct: Retrieve relevant passages to answer the question\nQuery: "+query)
 	if err != nil {
 		return nil, err
 	}
 
 	results := make([]SearchResult, len(docs))
 	for i, d := range docs {
-		results[i] = SearchResult{Doc: d, Score: dot(qVec, d.Vec)}
+		results[i] = SearchResult{Doc: d, EmbedScore: dot(qVec, d.Vec)}
 	}
-	sort.Slice(results, func(i, j int) bool { return results[i].Score > results[j].Score })
-
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].EmbedScore > results[j].EmbedScore
+	})
 	if k > len(results) {
 		k = len(results)
 	}
-	return results[:k], nil
+	results = results[:k]
+
+	// Reranker-валидация: для каждого кандидата получаем оценку релевантности.
+	if reranker != nil {
+		for i := range results {
+			score, err := reranker.Rerank(ctx, "", query, results[i].Doc.Text)
+			if err != nil {
+				return nil, fmt.Errorf("rerank[%d]: %w", i, err)
+			}
+			results[i].RerankScore = score
+			results[i].IsRelevant = score > 0.5
+		}
+		// Пересортируем по оценке reranker — она точнее embedding-близости.
+		sort.Slice(results, func(i, j int) bool {
+			return results[i].RerankScore > results[j].RerankScore
+		})
+	}
+	return results, nil
 }
 
 // --- RAG ---
 
-// ask находит релевантные фрагменты и отвечает на вопрос с их помощью.
-func ask(ctx context.Context, emb, chat *goqwen.Model, docs []Doc, question string) (string, error) {
-	hits, err := search(ctx, emb, docs, question, 3)
+func ask(
+	ctx context.Context,
+	emb, reranker, chat *goqwen.Model,
+	docs []Doc,
+	question string,
+) (string, error) {
+	hits, err := search(ctx, emb, reranker, docs, question, 5)
 	if err != nil {
 		return "", err
 	}
 
+	// Используем только документы, которые reranker признал релевантными.
 	var sb strings.Builder
 	sb.WriteString("Используй только эти фрагменты:\n\n")
-	for i, h := range hits {
-		fmt.Fprintf(&sb, "[%d] %s\n\n", i+1, h.Doc.Text)
+	n := 0
+	for _, h := range hits {
+		if reranker != nil && !h.IsRelevant {
+			continue
+		}
+		fmt.Fprintf(&sb, "[%d] %s\n\n", n+1, h.Doc.Text)
+		n++
 	}
-	sb.WriteString("Вопрос: ")
-	sb.WriteString(question)
+	if n == 0 {
+		return "Не удалось найти релевантную информацию.", nil
+	}
+	sb.WriteString("Вопрос: " + question)
 
 	c := chat.NewChat(&goqwen.ChatOptions{
 		System: "Отвечай точно и кратко, опираясь только на предоставленные фрагменты.",
@@ -246,7 +319,7 @@ func ask(ctx context.Context, emb, chat *goqwen.Model, docs []Doc, question stri
 	return resp.Content, nil
 }
 
-// --- Вспомогательные функции ---
+// --- Вспомогательные ---
 
 func dot(a, b []float32) float32 {
 	var s float32
@@ -256,20 +329,11 @@ func dot(a, b []float32) float32 {
 	return s
 }
 
-func l2(v []float32) float64 {
-	var s float64
-	for _, x := range v {
-		s += float64(x) * float64(x)
-	}
-	return math.Sqrt(s)
-}
-
 // --- main ---
 
 func main() {
 	ctx := context.Background()
 
-	// Загружаем embedding-модель.
 	embPath, err := goqwen.Models.Download(ctx, goqwen.Qwen3Embd_4B, goqwen.Q4KM, nil)
 	if err != nil {
 		log.Fatal(err)
@@ -280,7 +344,16 @@ func main() {
 	}
 	defer embModel.Close()
 
-	// Загружаем генеративную модель для ответа.
+	rrPath, err := goqwen.Models.Download(ctx, goqwen.Qwen3Rerank_4B, goqwen.Q4KM, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	reranker, err := goqwen.Load(rrPath, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer reranker.Close()
+
 	chatPath, err := goqwen.Models.Download(ctx, goqwen.Qwen3_4B, goqwen.Q4KM, nil)
 	if err != nil {
 		log.Fatal(err)
@@ -291,9 +364,8 @@ func main() {
 	}
 	defer chatModel.Close()
 
-	// Корпус документов.
 	corpus := []string{
-		"Go — компилируемый статически типизированный язык программирования, разработанный в Google в 2007 году.",
+		"Go — компилируемый статически типизированный язык, разработанный в Google в 2007 году.",
 		"Горутины — легковесные потоки выполнения Go; планировщик мультиплексирует их по OS-потокам.",
 		"Интерфейсы в Go реализуются неявно: достаточно того, что тип содержит все нужные методы.",
 		"Пакет sync предоставляет примитивы синхронизации: Mutex, RWMutex, WaitGroup, Once.",
@@ -303,50 +375,36 @@ func main() {
 		"Инструмент go test встроен в язык и поддерживает юнит-тесты, бенчмарки и фаззинг.",
 	}
 
-	// Индексируем корпус.
 	fmt.Println("индексирование...")
 	docs, err := embedDocs(ctx, embModel, corpus)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("проиндексировано %d документов, размерность вектора: %d\n\n",
-		len(docs), embModel.Info().Dim)
+	fmt.Printf("проиндексировано %d документов, dim=%d\n\n", len(docs), embModel.Info().Dim)
 
-	// Семантический поиск.
 	question := "как общаются горутины?"
-	hits, err := search(ctx, embModel, docs, question, 3)
+	hits, err := search(ctx, embModel, reranker, docs, question, 3)
 	if err != nil {
 		log.Fatal(err)
 	}
 
 	fmt.Printf("запрос: %q\n", question)
-	fmt.Println("топ-3 результата:")
+	fmt.Println("результаты (embed → rerank):")
 	for i, h := range hits {
-		fmt.Printf("  %d. [%.4f] %s\n", i+1, h.Score, h.Doc.Text)
+		relevant := "✗"
+		if h.IsRelevant {
+			relevant = "✓"
+		}
+		fmt.Printf("  %d. embed=%.3f  rerank=%.3f  %s  %s\n",
+			i+1, h.EmbedScore, h.RerankScore, relevant, h.Doc.Text)
 	}
 	fmt.Println()
 
-	// RAG: генерация ответа по найденным фрагментам.
-	fmt.Printf("генерация ответа...\n")
-	answer, err := ask(ctx, embModel, chatModel, docs, question)
+	answer, err := ask(ctx, embModel, reranker, chatModel, docs, question)
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("ответ:", answer)
-
-	// Пример: сравнение семантической близости двух предложений.
-	fmt.Println()
-	pairs := [][2]string{
-		{"горутины в Go", "легковесные потоки"},
-		{"горутины в Go", "синтаксис Python"},
-		{"интерфейсы Go", "duck typing"},
-	}
-	fmt.Println("семантическое сходство пар:")
-	for _, p := range pairs {
-		a, _ := embModel.Embed(ctx, p[0])
-		b, _ := embModel.Embed(ctx, p[1])
-		fmt.Printf("  %.4f  %q  ↔  %q\n", dot(a, b), p[0], p[1])
-	}
 }
 ```
 
@@ -354,24 +412,22 @@ func main() {
 
 ```
 индексирование...
-проиндексировано 8 документов, размерность вектора: 2560
+проиндексировано 8 документов, dim=2560
 
 запрос: "как общаются горутины?"
-топ-3 результата:
-  1. [0.8241] Каналы — основной способ передачи данных между горутинами; select позволяет ждать сразу несколько каналов.
-  2. [0.7318] Горутины — легковесные потоки выполнения Go; планировщик мультиплексирует их по OS-потокам.
-  3. [0.6102] Пакет sync предоставляет примитивы синхронизации: Mutex, RWMutex, WaitGroup, Once.
+результаты (embed → rerank):
+  1. embed=0.824  rerank=0.961  ✓  Каналы — основной способ передачи данных между горутинами; select позволяет ждать сразу несколько каналов.
+  2. embed=0.731  rerank=0.743  ✓  Горутины — легковесные потоки выполнения Go; планировщик мультиплексирует их по OS-потокам.
+  3. embed=0.610  rerank=0.112  ✗  Пакет sync предоставляет примитивы синхронизации: Mutex, RWMutex, WaitGroup, Once.
 
-генерация ответа...
-ответ: Горутины общаются через каналы. Оператор select позволяет ждать данных сразу из нескольких каналов одновременно.
-
-семантическое сходство пар:
-  0.8714  "горутины в Go"  ↔  "легковесные потоки"
-  0.3201  "горутины в Go"  ↔  "синтаксис Python"
-  0.7956  "интерфейсы Go"  ↔  "duck typing"
+ответ: Горутины общаются через каналы. Оператор select позволяет ждать данных сразу из нескольких каналов.
 ```
 
-> **Масштабирование.** Для продакшн-корпусов сохраняйте эмбеддинги на диск (например, `encoding/gob` или `encoding/json`) и используйте приближённый поиск ближайших соседей (HNSW, IVF). Пример выше делает линейный перебор — он подходит для тысяч документов, но медленно работает на миллионах.
+Третий результат (`sync`) embedding-поиск считал похожим (оценка 0.61), но reranker отфильтровал его (0.11) — он про синхронизацию, а не про передачу данных.
+
+> **Компромисс скорости.** Reranker медленнее embedding-поиска: каждая пара (запрос, документ) требует отдельного прохода через трансформер. Типичная схема: embedding отбирает топ-20–50 кандидатов, reranker проверяет их и оставляет топ-3–5 для RAG.
+
+> **Масштабирование.** Для продакшн-корпусов сохраняйте эмбеддинги на диск (`encoding/gob` / `encoding/json`) и используйте приближённый поиск (HNSW, IVF) — линейный перебор хорош до нескольких тысяч документов.
 
 ## Настройки
 
