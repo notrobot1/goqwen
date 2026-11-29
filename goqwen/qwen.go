@@ -214,6 +214,32 @@ func (m *Model) Embed(ctx context.Context, text string) ([]float32, error) {
 		return nil, ErrContextOverflow
 	}
 
+	// GPU-путь: используем llamacpp с embedding-контекстом.
+	if m.llm != nil {
+		if embCtx, err := m.llm.NewEmbeddingContext(); err == nil {
+			defer embCtx.Free()
+			for i, tok := range tokens {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				default:
+				}
+				if _, err := embCtx.Decode(int32(tok), i); err != nil {
+					return nil, fmt.Errorf("goqwen: embed (gpu): %w", err)
+				}
+			}
+			// GetEmbedding(0) — скрытое состояние последнего декодированного токена.
+			raw := embCtx.GetEmbedding(0)
+			if raw != nil {
+				emb := make([]float32, len(raw))
+				copy(emb, raw)
+				l2Normalize(emb)
+				return emb, nil
+			}
+		}
+	}
+
+	// CPU-путь (чистый Go).
 	state := m.net.NewState(m.ctx)
 	for _, tok := range tokens[:len(tokens)-1] {
 		select {
@@ -225,12 +251,10 @@ func (m *Model) Embed(ctx context.Context, text string) ([]float32, error) {
 			return nil, fmt.Errorf("goqwen: embed: %w", err)
 		}
 	}
-
 	emb, err := state.EvalEmbed(tokens[len(tokens)-1])
 	if err != nil {
 		return nil, fmt.Errorf("goqwen: embed: %w", err)
 	}
-
 	l2Normalize(emb)
 	return emb, nil
 }
@@ -267,6 +291,39 @@ func (m *Model) Rerank(ctx context.Context, task, query, document string) (float
 		return 0, ErrContextOverflow
 	}
 
+	yesID, hasYes := m.tok.ID("yes")
+	noID, hasNo := m.tok.ID("no")
+	if !hasYes || !hasNo {
+		return 0, errors.New("goqwen: rerank: токены \"yes\"/\"no\" не найдены в словаре — модель не является Qwen3-Reranker")
+	}
+
+	rerankScore := func(logits []float32) float32 {
+		return float32(1 / (1 + math.Exp(-float64(logits[yesID]-logits[noID]))))
+	}
+
+	// GPU-путь.
+	if m.llm != nil {
+		if rrCtx, err := m.llm.NewContext(); err == nil {
+			defer rrCtx.Free()
+			for i, tok := range tokens[:len(tokens)-1] {
+				select {
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				default:
+				}
+				if _, err := rrCtx.Decode(int32(tok), i); err != nil {
+					return 0, fmt.Errorf("goqwen: rerank (gpu): %w", err)
+				}
+			}
+			logits, err := rrCtx.Decode(int32(tokens[len(tokens)-1]), len(tokens)-1)
+			if err != nil {
+				return 0, fmt.Errorf("goqwen: rerank (gpu): %w", err)
+			}
+			return rerankScore(logits), nil
+		}
+	}
+
+	// CPU-путь (чистый Go).
 	state := m.net.NewState(m.ctx)
 	for _, tok := range tokens[:len(tokens)-1] {
 		select {
@@ -278,20 +335,11 @@ func (m *Model) Rerank(ctx context.Context, task, query, document string) (float
 			return 0, fmt.Errorf("goqwen: rerank: %w", err)
 		}
 	}
-
 	logits, err := state.Eval(tokens[len(tokens)-1], true)
 	if err != nil {
 		return 0, fmt.Errorf("goqwen: rerank: %w", err)
 	}
-
-	// Счёт = sigmoid(logit("yes") − logit("no")).
-	yesID, hasYes := m.tok.ID("yes")
-	noID, hasNo := m.tok.ID("no")
-	if !hasYes || !hasNo {
-		return 0, errors.New("goqwen: rerank: токены \"yes\"/\"no\" не найдены в словаре — модель не является Qwen3-Reranker")
-	}
-	score := float32(1 / (1 + math.Exp(-float64(logits[yesID]-logits[noID]))))
-	return score, nil
+	return rerankScore(logits), nil
 }
 
 func l2Normalize(v []float32) {

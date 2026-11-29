@@ -123,6 +123,26 @@ func (m *Model) NewContext() (*Context, error) {
 	return &Context{m: m, ctx: ctx}, nil
 }
 
+// NewEmbeddingContext создаёт контекст для извлечения эмбеддингов.
+// Отличие от NewContext: параметр embeddings=true заставляет llama.cpp
+// сохранять скрытые состояния (нужно для GetEmbedding).
+func (m *Model) NewEmbeddingContext() (*Context, error) {
+	cp := C.llama_context_default_params()
+	if m.ctxSize > 0 {
+		cp.n_ctx = C.uint32_t(m.ctxSize)
+	}
+	if m.threads > 0 {
+		cp.n_threads = C.int32_t(m.threads)
+		cp.n_threads_batch = C.int32_t(m.threads)
+	}
+	cp.embeddings = C.bool(true)
+	ctx := C.llama_init_from_model(m.model, cp)
+	if ctx == nil {
+		return nil, errors.New("llamacpp: не удалось создать embedding-контекст")
+	}
+	return &Context{m: m, ctx: ctx}, nil
+}
+
 // Free освобождает KV-кэш этого чата (не затрагивает веса).
 func (c *Context) Free() {
 	if c.ctx != nil {
@@ -143,6 +163,18 @@ func (c *Context) Decode(token int32, pos int) ([]float32, error) {
 	}
 	logits := C.llama_get_logits(c.ctx)
 	return unsafe.Slice((*float32)(unsafe.Pointer(logits)), c.m.nVocab), nil
+}
+
+// GetEmbedding возвращает скрытое состояние i-го токена из последнего батча.
+// При поштучном декодировании (make_batch_one) i всегда 0.
+// Срез принадлежит llamacpp и действителен до следующего Decode.
+func (c *Context) GetEmbedding(i int32) []float32 {
+	embd := C.llama_get_embeddings_ith(c.ctx, C.int32_t(i))
+	if embd == nil {
+		return nil
+	}
+	n := int(C.llama_model_n_embd(c.m.model))
+	return unsafe.Slice((*float32)(unsafe.Pointer(embd)), n)
 }
 
 // ClearKVCache удаляет из KV-кэша все позиции начиная с fromPos.

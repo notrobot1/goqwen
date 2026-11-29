@@ -18,11 +18,13 @@ func (m *Model) NVocab() int                                  { return 0 }
 func (m *Model) EOSToken() int32                              { return 2 }
 func (m *Model) Tokenize(text string, addSpecial bool) []int32 { return nil }
 func (m *Model) TokenToString(token int32) string             { return "" }
-func (m *Model) NewContext() (*Context, error)                { return nil, errNotBuilt }
+func (m *Model) NewContext() (*Context, error)          { return nil, errNotBuilt }
+func (m *Model) NewEmbeddingContext() (*Context, error) { return nil, errNotBuilt }
 
 // Context — заглушка KV-кэша.
 type Context struct{}
 
-func (c *Context) Free()                                              {}
-func (c *Context) Decode(token int32, pos int) ([]float32, error)    { return nil, errNotBuilt }
-func (c *Context) ClearKVCache(seqID, fromPos int)                    {}
+func (c *Context) Free()                                           {}
+func (c *Context) Decode(token int32, pos int) ([]float32, error) { return nil, errNotBuilt }
+func (c *Context) GetEmbedding(i int32) []float32                 { return nil }
+func (c *Context) ClearKVCache(seqID, fromPos int)                {}
