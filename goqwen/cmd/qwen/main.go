@@ -14,7 +14,7 @@ import (
 	"os/signal"
 	"strings"
 
-	"github.com/notrobot1/goqwen/goqwen/goqwen"
+	"github.com/notrobot1/goqwen/goqwen"
 )
 
 func main() {

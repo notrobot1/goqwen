@@ -1,563 +1,450 @@
 # goqwen
 
-Запуск языковых моделей [Qwen](https://qwenlm.github.io/) локально, на чистом Go — без cgo, без llama.cpp и без сторонних зависимостей. Только стандартная библиотека.
+Локальный запуск моделей **Qwen** (Qwen2.5, Qwen2.5-Coder, Qwen3, Qwen3-Embedding) на чистом Go.
 
-Поддерживаются Qwen2.5, Qwen2.5-Coder и Qwen3. Модели читаются из файлов GGUF. Векторная арифметика автоматически выбирает лучшее ядро под процессор: AVX-512, AVX2+FMA, NEON или переносимый Go.
+- Только стандартная библиотека: без cgo, без llama.cpp, без сторонних модулей.
+- Читает официальные файлы GGUF (в том числе разбитые на части).
+- Векторные вычисления вынесены в пакет `vec/` и выбирают реализацию под процессор.
+- Диалог с историей, потоковый вывод, инструменты (tools), режим рассуждений Qwen3, векторизация текста (Qwen3-Embedding).
+- Встроенный каталог моделей и загрузчик с Hugging Face с докачкой.
 
-Опционально: GPU-ускорение через **llama.cpp** (Metal на Apple Silicon, CUDA на NVIDIA, Vulkan на AMD/Intel) — подключается одним флагом при сборке, без изменений в коде.
+Требуется Go 1.21+. Имя модуля — `goqwen`; при публикации замените его в `go.mod` и импортах на свой путь.
 
----
+## Быстрый старт
 
-## Установка
+```go
+ctx := context.Background()
 
-```bash
-go get github.com/notrobot1/goqwen/goqwen
+// Скачать модель из каталога (если её ещё нет) и загрузить.
+path, err := goqwen.Models.Download(ctx, goqwen.Qwen25_05B, goqwen.Q8_0, nil)
+model, err := goqwen.Load(path, nil) // или goqwen.Load("/path/model.gguf", nil)
+
+chat := model.NewChat(&goqwen.ChatOptions{System: "Отвечай кратко."})
+
+resp, err := chat.Send(ctx, "Привет! Кто ты?")
+fmt.Println(resp.Content)
+
+// Потоковый вывод; диалог помнит предыдущие реплики.
+resp, err = chat.SendStream(ctx, "Расскажи подробнее", func(text string) { fmt.Print(text) })
 ```
 
-Требуется Go 1.21+.
+Один вопрос без истории: `answer, err := model.Ask(ctx, "…")`.
+Продолжение произвольного текста без шаблона диалога: `model.Complete(ctx, prompt, nil, nil)`.
 
----
+## Каталог моделей
 
-## Сценарии использования
+`goqwen.Models` — структура `Catalog` со списком моделей, которые можно загрузить:
 
-### 1. Минимальный пример
+```go
+for _, m := range goqwen.Models.Models {
+    fmt.Println(m.ID, m.Family, m.Parameters, m.Quants())
+}
+m, ok := goqwen.Models.Find("qwen2.5-7b-instruct")
+small := goqwen.Models.FitsIn(4 << 30)        // модели, у которых есть вариант до 4 ГБ
+path, err := goqwen.Models.Download(ctx, goqwen.Qwen3_4B, goqwen.Q4KM, &goqwen.DownloadOptions{
+    Dir:      "./models",
+    Progress: func(p goqwen.DownloadProgress) { /* p.Done / p.Total */ },
+})
+```
 
-Скачать модель из каталога и задать один вопрос:
+| Семейство | Модели | Константы |
+|---|---|---|
+| Qwen2.5 | 0.5B, 1.5B, 3B, 7B, 14B, 32B, 72B | `Qwen25_05B` … `Qwen25_72B` |
+| Qwen2.5-Coder | 0.5B, 1.5B, 3B, 7B, 14B, 32B | `Qwen25Coder_05B` … `Qwen25Coder_32B` |
+| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B, 32B | `Qwen3_06B` … `Qwen3_32B` |
+| Qwen3-Embedding | 0.6B, 4B, 8B | `Qwen3Embd_06B`, `Qwen3Embd_4B`, `Qwen3Embd_8B` |
+
+Квантования: `Q2K`, `Q3KM`, `Q4_0`, `Q4KM`, `Q5_0`, `Q5KM`, `Q6K`, `Q8_0`, `FP16` (набор зависит от модели).
+Каталог можно дополнять своими записями — это обычный срез. Любой другой GGUF архитектуры `qwen2`/`qwen3` загружается через `Load` по пути.
+
+Модели скачиваются в `<кэш пользователя>/goqwen` (переопределяется `DownloadOptions.Dir` или переменной `GOQWEN_MODELS`). Зеркало Hugging Face задаётся `HF_ENDPOINT`, токен — `HF_TOKEN`.
+
+## Инструменты (tools)
+
+Инструмент с обработчиком библиотека вызывает сама и возвращает результат модели:
+
+```go
+weather := goqwen.Tool{
+    Name:        "get_weather",
+    Description: "Get the current weather in a given city",
+    Parameters: goqwen.ObjectSchema(map[string]map[string]any{
+        "city": goqwen.PropString("City name"),
+    }, "city"),
+    Handler: goqwen.ToolFunc(func(ctx context.Context, a struct {
+        City string `json:"city"`
+    }) (string, error) {
+        return `{"temperature_c": 7, "condition": "rain"}`, nil
+    }),
+}
+chat := model.NewChat(&goqwen.ChatOptions{Tools: []goqwen.Tool{weather}})
+resp, _ := chat.Send(ctx, "What's the weather in Kyiv?")
+fmt.Println(resp.Content, len(resp.Executed))
+```
+
+Инструмент без `Handler` возвращается вызывающей стороне:
+
+```go
+resp, _ := chat.Send(ctx, "…")
+for _, call := range resp.ToolCalls {        // resp.FinishReason == "tool_calls"
+    var args struct{ A, B float64 }
+    call.Bind(&args)
+    chat.AddToolResult(call.Name, fmt.Sprint(args.A*args.B))
+}
+resp, _ = chat.Continue(ctx, nil)
+```
+
+Список инструментов можно менять на ходу: `chat.SetTools(...)`, `chat.AddTool(...)`.
+Маленькие модели (0.5B) вызывают инструменты неуверенно — для этого лучше брать 1.5B и больше.
+
+## Векторизация текста (Embedding)
+
+`model.Embed` возвращает L2-нормированный вектор для произвольного текста. Метод рассчитан на модели **Qwen3-Embedding**; он использует скрытое состояние последнего токена после всех слоёв трансформера (EOS pooling).
+
+```go
+ctx := context.Background()
+
+path, _ := goqwen.Models.Download(ctx, goqwen.Qwen3Embd_4B, goqwen.Q4KM, nil)
+model, _ := goqwen.Load(path, nil)
+defer model.Close()
+
+// Эмбеддинг документа — чистый текст.
+docVec, _ := model.Embed(ctx, "Go — компилируемый статически типизированный язык.")
+
+// Эмбеддинг поискового запроса.
+// Qwen3-Embedding ожидает инструкцию перед запросом; без неё качество поиска ниже.
+queryVec, _ := model.Embed(ctx, "Instruct: Retrieve relevant passages\nQuery: язык программирования Go")
+
+// Оба вектора L2-нормированы → косинусное сходство = скалярное произведение.
+score := dot(queryVec, docVec)
+fmt.Printf("сходство: %.4f\n", score)
+```
+
+```go
+func dot(a, b []float32) float32 {
+    var s float32
+    for i := range a {
+        s += a[i] * b[i]
+    }
+    return s
+}
+```
+
+### Формат инструкции
+
+Qwen3-Embedding обучена с инструкциями для запросов. Документы индексируются без инструкции:
+
+| Тип | Формат |
+|---|---|
+| Поисковый запрос | `"Instruct: <задача>\nQuery: <текст>"` |
+| Документ / пассаж | `"<текст>"` |
+| Семантическое сходство | без инструкции для обеих сторон |
+
+Текст обрезается окном контекста модели (по умолчанию 4096 токенов); для длинных документов увеличьте `Options.ContextSize`.
+
+### Выбор модели
+
+| Модель | Размер Q4KM | Размерность вектора | Когда брать |
+|---|---|---|---|
+| `Qwen3Embd_06B` | ~0.4 ГБ | 1024 | быстрое прототипирование |
+| `Qwen3Embd_4B` | ~2.5 ГБ | 2560 | баланс скорости и качества |
+| `Qwen3Embd_8B` | ~5.0 ГБ | 4096 | максимальное качество |
+
+Размерность вектора можно узнать из `model.Info().Dim` после загрузки.
+
+### Пример: семантический поиск и RAG
+
+Полный пример — индексирование корпуса, поиск ближайших соседей, генерация ответа по найденным фрагментам.
 
 ```go
 package main
 
 import (
-    "context"
-    "fmt"
-    "log"
+	"context"
+	"fmt"
+	"log"
+	"math"
+	"sort"
+	"strings"
 
-    "github.com/notrobot1/goqwen/goqwen"
+	"goqwen"
 )
+
+// --- Типы ---
+
+type Doc struct {
+	Text string
+	Vec  []float32
+}
+
+type SearchResult struct {
+	Doc   Doc
+	Score float32
+}
+
+// --- Индексирование ---
+
+// embedDocs возвращает срез Doc с заполненными векторами.
+// Документы передаются как есть — без инструкции.
+func embedDocs(ctx context.Context, emb *goqwen.Model, texts []string) ([]Doc, error) {
+	docs := make([]Doc, len(texts))
+	for i, t := range texts {
+		v, err := emb.Embed(ctx, t)
+		if err != nil {
+			return nil, fmt.Errorf("doc[%d]: %w", i, err)
+		}
+		docs[i] = Doc{Text: t, Vec: v}
+	}
+	return docs, nil
+}
+
+// --- Поиск ---
+
+// search возвращает k ближайших документов для запроса.
+// Запрос оборачивается инструкцией, рекомендованной Qwen3-Embedding.
+func search(ctx context.Context, emb *goqwen.Model, docs []Doc, query string, k int) ([]SearchResult, error) {
+	qVec, err := emb.Embed(ctx, "Instruct: Retrieve relevant passages to answer the question\nQuery: "+query)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]SearchResult, len(docs))
+	for i, d := range docs {
+		results[i] = SearchResult{Doc: d, Score: dot(qVec, d.Vec)}
+	}
+	sort.Slice(results, func(i, j int) bool { return results[i].Score > results[j].Score })
+
+	if k > len(results) {
+		k = len(results)
+	}
+	return results[:k], nil
+}
+
+// --- RAG ---
+
+// ask находит релевантные фрагменты и отвечает на вопрос с их помощью.
+func ask(ctx context.Context, emb, chat *goqwen.Model, docs []Doc, question string) (string, error) {
+	hits, err := search(ctx, emb, docs, question, 3)
+	if err != nil {
+		return "", err
+	}
+
+	var sb strings.Builder
+	sb.WriteString("Используй только эти фрагменты:\n\n")
+	for i, h := range hits {
+		fmt.Fprintf(&sb, "[%d] %s\n\n", i+1, h.Doc.Text)
+	}
+	sb.WriteString("Вопрос: ")
+	sb.WriteString(question)
+
+	c := chat.NewChat(&goqwen.ChatOptions{
+		System: "Отвечай точно и кратко, опираясь только на предоставленные фрагменты.",
+	})
+	resp, err := c.Send(ctx, sb.String())
+	if err != nil {
+		return "", err
+	}
+	return resp.Content, nil
+}
+
+// --- Вспомогательные функции ---
+
+func dot(a, b []float32) float32 {
+	var s float32
+	for i := range a {
+		s += a[i] * b[i]
+	}
+	return s
+}
+
+func l2(v []float32) float64 {
+	var s float64
+	for _, x := range v {
+		s += float64(x) * float64(x)
+	}
+	return math.Sqrt(s)
+}
+
+// --- main ---
 
 func main() {
-    ctx := context.Background()
+	ctx := context.Background()
 
-    path, err := goqwen.Models.Download(ctx, goqwen.Qwen25_05B, goqwen.Q8_0, nil)
-    if err != nil {
-        log.Fatal(err)
-    }
+	// Загружаем embedding-модель.
+	embPath, err := goqwen.Models.Download(ctx, goqwen.Qwen3Embd_4B, goqwen.Q4KM, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	embModel, err := goqwen.Load(embPath, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer embModel.Close()
 
-    model, err := goqwen.Load(path, nil)
-    if err != nil {
-        log.Fatal(err)
-    }
+	// Загружаем генеративную модель для ответа.
+	chatPath, err := goqwen.Models.Download(ctx, goqwen.Qwen3_4B, goqwen.Q4KM, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	chatModel, err := goqwen.Load(chatPath, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer chatModel.Close()
 
-    chat := model.NewChat(nil)
-    resp, err := chat.Send(ctx, "Привет! Кто ты?")
-    if err != nil {
-        log.Fatal(err)
-    }
-    fmt.Println(resp.Content)
+	// Корпус документов.
+	corpus := []string{
+		"Go — компилируемый статически типизированный язык программирования, разработанный в Google в 2007 году.",
+		"Горутины — легковесные потоки выполнения Go; планировщик мультиплексирует их по OS-потокам.",
+		"Интерфейсы в Go реализуются неявно: достаточно того, что тип содержит все нужные методы.",
+		"Пакет sync предоставляет примитивы синхронизации: Mutex, RWMutex, WaitGroup, Once.",
+		"Go компилируется в один статический бинарник без внешних зависимостей в рантайме.",
+		"Каналы — основной способ передачи данных между горутинами; select позволяет ждать сразу несколько каналов.",
+		"Дженерики появились в Go 1.18 и позволяют писать типобезопасный код с параметрами типов.",
+		"Инструмент go test встроен в язык и поддерживает юнит-тесты, бенчмарки и фаззинг.",
+	}
+
+	// Индексируем корпус.
+	fmt.Println("индексирование...")
+	docs, err := embedDocs(ctx, embModel, corpus)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("проиндексировано %d документов, размерность вектора: %d\n\n",
+		len(docs), embModel.Info().Dim)
+
+	// Семантический поиск.
+	question := "как общаются горутины?"
+	hits, err := search(ctx, embModel, docs, question, 3)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Printf("запрос: %q\n", question)
+	fmt.Println("топ-3 результата:")
+	for i, h := range hits {
+		fmt.Printf("  %d. [%.4f] %s\n", i+1, h.Score, h.Doc.Text)
+	}
+	fmt.Println()
+
+	// RAG: генерация ответа по найденным фрагментам.
+	fmt.Printf("генерация ответа...\n")
+	answer, err := ask(ctx, embModel, chatModel, docs, question)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("ответ:", answer)
+
+	// Пример: сравнение семантической близости двух предложений.
+	fmt.Println()
+	pairs := [][2]string{
+		{"горутины в Go", "легковесные потоки"},
+		{"горутины в Go", "синтаксис Python"},
+		{"интерфейсы Go", "duck typing"},
+	}
+	fmt.Println("семантическое сходство пар:")
+	for _, p := range pairs {
+		a, _ := embModel.Embed(ctx, p[0])
+		b, _ := embModel.Embed(ctx, p[1])
+		fmt.Printf("  %.4f  %q  ↔  %q\n", dot(a, b), p[0], p[1])
+	}
 }
 ```
 
----
+**Вывод программы** (пример):
 
-### 2. Загрузка локального файла GGUF
+```
+индексирование...
+проиндексировано 8 документов, размерность вектора: 2560
 
-Если модель уже скачана вручную, передайте путь напрямую:
+запрос: "как общаются горутины?"
+топ-3 результата:
+  1. [0.8241] Каналы — основной способ передачи данных между горутинами; select позволяет ждать сразу несколько каналов.
+  2. [0.7318] Горутины — легковесные потоки выполнения Go; планировщик мультиплексирует их по OS-потокам.
+  3. [0.6102] Пакет sync предоставляет примитивы синхронизации: Mutex, RWMutex, WaitGroup, Once.
 
-```go
-model, err := goqwen.Load("/path/to/model.gguf", nil)
+генерация ответа...
+ответ: Горутины общаются через каналы. Оператор select позволяет ждать данных сразу из нескольких каналов одновременно.
+
+семантическое сходство пар:
+  0.8714  "горутины в Go"  ↔  "легковесные потоки"
+  0.3201  "горутины в Go"  ↔  "синтаксис Python"
+  0.7956  "интерфейсы Go"  ↔  "duck typing"
 ```
 
-Для модели, разбитой на части (`…-00001-of-0000N.gguf`), достаточно указать любую часть — остальные должны лежать рядом.
+> **Масштабирование.** Для продакшн-корпусов сохраняйте эмбеддинги на диск (например, `encoding/gob` или `encoding/json`) и используйте приближённый поиск ближайших соседей (HNSW, IVF). Пример выше делает линейный перебор — он подходит для тысяч документов, но медленно работает на миллионах.
 
----
-
-### 3. Выбор модели и квантования
-
-Посмотреть доступные модели и их квантования:
+## Настройки
 
 ```go
-// Все модели каталога
-for _, m := range goqwen.Models.Models {
-    fmt.Println(m)
-}
-
-// Только семейство Qwen2.5
-for _, m := range goqwen.Models.Family("Qwen2.5") {
-    fmt.Println(m.ID, m.Quants())
-}
-
-// Модели, которые поместятся в N байт оперативной памяти
-for _, m := range goqwen.Models.FitsIn(8 * 1024 * 1024 * 1024) { // 8 ГБ
-    fmt.Println(m.ID)
-}
-```
-
-Константы идентификаторов:
-
-| Константа | Модель |
-|---|---|
-| `goqwen.Qwen25_05B` … `Qwen25_72B` | Qwen2.5 Instruct 0.5B–72B |
-| `goqwen.Qwen25Coder_05B` … `Qwen25Coder_32B` | Qwen2.5-Coder 0.5B–32B |
-| `goqwen.Qwen3_06B` … `Qwen3_32B` | Qwen3 0.6B–32B |
-
-Доступные квантования: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K_M`, `Q5_K_M`, `F16`, `BF16`.
-
----
-
-### 4. Параметры загрузки модели
-
-```go
-model, err := goqwen.Load(path, &goqwen.Options{
-    Threads:       8,     // число потоков (0 — по числу ядер)
-    ContextSize:   8192,  // окно контекста в токенах (0 — 4096)
-    ExpandWeights: true,  // распаковать веса в float32: быстрее, но больше RAM
-    Verbose:       false, // показывать внутренние логи llama.cpp (по умолчанию false)
-    Progress: func(done, total int) {
-        fmt.Printf("\rзагрузка: %d / %d МБ", done/1e6, total/1e6)
-    },
+model, _ := goqwen.Load(path, &goqwen.Options{
+    Threads:       8,     // 0 — по числу ядер
+    ContextSize:   8192,  // 0 — 4096
+    ExpandWeights: false, // true — распаковать веса в float32 (быстрее, больше памяти)
 })
-```
 
-Получить информацию о загруженной модели:
-
-```go
-info := model.Info()
-fmt.Printf("%s: %d слоёв, веса %s (%.0f МБ), SIMD %s, потоков %d\n",
-    info.Name, info.Layers, info.WeightFormat,
-    float64(info.WeightBytes)/1e6, info.SIMD, info.Threads)
-```
-
----
-
-### 5. Диалог с историей
-
-Chat сохраняет историю сообщений автоматически. При приближении к границе контекста старые сообщения вытесняются:
-
-```go
-chat := model.NewChat(&goqwen.ChatOptions{
-    System: "Ты — полезный ассистент. Отвечай кратко.",
-})
-defer chat.Close() // освобождает KV-кэш (важно при GPU-бэкенде)
-
-resp, _ := chat.Send(ctx, "Назови столицу Франции.")
-fmt.Println(resp.Content) // Париж
-
-resp, _ = chat.Send(ctx, "А Германии?") // модель помнит контекст
-fmt.Println(resp.Content) // Берлин
-
-// Сбросить историю, но сохранить системный промпт
-chat.Reset()
-```
-
----
-
-### 6. Потоковая генерация
-
-Получать токены по мере генерации:
-
-```go
-resp, err := chat.SendStream(ctx, "Объясни теорему Пифагора", func(token string) {
-    fmt.Print(token)
-})
-fmt.Println()
-fmt.Printf("[%d токенов, %.1f ток/с]\n",
-    resp.Usage.CompletionTokens, resp.TokensPerSecond())
-```
-
----
-
-### 7. Параметры сэмплинга
-
-```go
-s := goqwen.DefaultSampling() // рекомендованные авторами Qwen параметры
-s.Temperature = 0.9
-s.TopP = 0.9
-s.TopK = 50
+s := goqwen.DefaultSampling() // temperature 0.7, top-k 20, top-p 0.8, штраф за повторы 1.05
 s.MaxTokens = 512
-
-chat := model.NewChat(&goqwen.ChatOptions{Sampling: &s})
-```
-
-Детерминированный режим (жадный декодинг):
-
-```go
-greedy := goqwen.Greedy()
-chat := model.NewChat(&goqwen.ChatOptions{Sampling: &greedy})
-```
-
----
-
-### 8. Режим рассуждений (Qwen3)
-
-Qwen3 поддерживает цепочку размышлений перед ответом (`<think>…</think>`):
-
-```go
-model, _ := goqwen.Load(path, nil) // модель Qwen3
-
-chat := model.NewChat(&goqwen.ChatOptions{Thinking: true})
-resp, _ := chat.Send(ctx, "Сколько простых чисел до 100?")
-
-fmt.Println("Ответ:", resp.Content)
-if resp.Reasoning != "" {
-    fmt.Println("Рассуждение:", resp.Reasoning)
-}
-```
-
----
-
-### 9. Вызов инструментов (function calling)
-
-#### Автоматический вызов (с обработчиком)
-
-Библиотека сама вызывает функцию и передаёт результат модели:
-
-```go
-type weatherArgs struct {
-    City string `json:"city"`
-}
-
-weather := goqwen.Tool{
-    Name:        "get_weather",
-    Description: "Get the current weather in a given city",
-    Parameters: goqwen.ObjectSchema(map[string]map[string]any{
-        "city": goqwen.PropString("City name, e.g. Kyiv"),
-    }, "city"),
-    Handler: goqwen.ToolFunc(func(ctx context.Context, a weatherArgs) (string, error) {
-        return fmt.Sprintf(`{"city":%q,"temperature_c":7,"condition":"rain"}`, a.City), nil
-    }),
-}
-
-chat := model.NewChat(&goqwen.ChatOptions{Tools: []goqwen.Tool{weather}})
-resp, _ := chat.Send(ctx, "What's the weather in Kyiv?")
-fmt.Println(resp.Content)
-fmt.Println("Выполнено вызовов:", len(resp.Executed))
-```
-
-#### Ручной вызов (без обработчика)
-
-```go
-calc := goqwen.Tool{
-    Name:        "multiply",
-    Description: "Multiply two numbers",
-    Parameters: goqwen.ObjectSchema(map[string]map[string]any{
-        "a": goqwen.PropNumber("first factor"),
-        "b": goqwen.PropNumber("second factor"),
-    }, "a", "b"),
-}
-
-chat := model.NewChat(&goqwen.ChatOptions{Tools: []goqwen.Tool{calc}})
-resp, _ := chat.Send(ctx, "Вычисли 1234 * 5678.")
-
-for _, call := range resp.ToolCalls {
-    var args struct{ A, B float64 }
-    call.Bind(&args)
-    chat.AddToolResult(call.Name, fmt.Sprint(args.A*args.B))
-}
-if len(resp.ToolCalls) > 0 {
-    resp, _ = chat.Continue(ctx, nil)
-}
-fmt.Println(resp.Content)
-```
-
-#### Вспомогательные функции для схем
-
-```go
-goqwen.PropString("описание", "опция1", "опция2") // строка, опционально с enum
-goqwen.PropNumber("описание")                      // число
-goqwen.PropInteger("описание")                     // целое
-goqwen.PropBool("описание")                        // булево
-goqwen.PropArray("описание", items)                // массив
-```
-
----
-
-### 10. Управление сообщениями вручную
-
-Прочитать, заменить или восстановить историю диалога:
-
-```go
-// Прочитать историю
-msgs := chat.Messages()
-
-// Восстановить сохранённую историю
-chat.SetMessages(msgs)
-
-// Добавить системный промпт позже
-chat.SetSystem("Ты эксперт по Go.")
-
-// Добавить или заменить инструменты
-chat.SetTools(tool1, tool2)
-chat.AddTool(tool3)
-```
-
----
-
-### 11. Низкоуровневое завершение (completion)
-
-Прямое завершение произвольного промпта без шаблона диалога:
-
-```go
-result, err := model.Complete(ctx, "Translate to English:\nПривет, мир!\n",
-    &goqwen.Sampling{Temperature: 0, MaxTokens: 64},
-    func(token string) { fmt.Print(token) },
-)
-```
-
-Быстрый однострочный вариант (без потока):
-
-```go
-result, err := model.Ask(ctx, "What is 2+2?")
-```
-
----
-
-### 12. Токенизатор
-
-```go
-ids := model.Tokenize("Привет, мир!")
-fmt.Println(ids) // []int{...}
-
-text := model.Detokenize(ids)
-fmt.Println(text) // Привет, мир!
-```
-
----
-
-## CLI — команда `qwen`
-
-```bash
-go install github.com/notrobot1/goqwen/goqwen/cmd/qwen@latest
-```
-
-| Флаг | По умолчанию | Описание |
-|---|---|---|
-| `-list` | — | Показать каталог моделей и выйти |
-| `-model` | `qwen2.5-0.5b-instruct` | Идентификатор модели из каталога |
-| `-quant` | авто | Квантование: `q4_k_m`, `q8_0`, … |
-| `-file` | — | Путь к локальному файлу GGUF |
-| `-dir` | — | Каталог для скачанных моделей |
-| `-system` | — | Системный промпт |
-| `-p` | — | Один запрос (без интерактивного режима) |
-| `-threads` | по числу ядер | Число потоков вычислений |
-| `-ctx` | 4096 | Размер окна контекста в токенах |
-| `-temp` | 0.7 | Температура (0 — детерминированно) |
-| `-max` | 2048 | Максимум токенов в ответе |
-| `-think` | false | Режим рассуждений (Qwen3) |
-| `-expand` | false | Распаковать веса в float32 |
-| `-verbose` | false | Показывать внутренние логи llama.cpp |
-
-**Примеры:**
-
-```bash
-# Показать список моделей
-qwen -list
-
-# Интерактивный чат
-qwen -model qwen2.5-0.5b-instruct
-
-# Один вопрос без интерактивного режима
-qwen -model qwen2.5-7b-instruct -p "Объясни, что такое горутина"
-
-# Локальный файл, конкретный системный промпт
-qwen -file ./model.gguf -system "Ты помощник программиста" -p "Напиши Hello World на Go"
-
-# Qwen3 с режимом рассуждений
-qwen -model qwen3-8b -think
-
-# Максимально быстрый ответ (expand + greedy)
-qwen -model qwen2.5-3b-instruct -expand -temp 0 -p "2+2?"
-```
-
-Команды в интерактивном режиме:
-
-| Команда | Действие |
-|---|---|
-| `/reset` | Очистить историю диалога |
-| `/exit` или `/quit` | Выйти |
-
----
-
-## CLI — бенчмарк векторных ядер `vecbench`
-
-Измеряет производительность SIMD-ядер пакета `vec` на текущем процессоре.
-
-```bash
-go run github.com/notrobot1/goqwen/goqwen/cmd/vecbench@latest
-```
-
-| Флаг | По умолчанию | Описание |
-|---|---|---|
-| `-ops` | `all` | Операции: `dot`, `axpy`, `matvec`, `q8`, `rmsnorm`, `rope` |
-| `-lvl` | `all` | Уровни SIMD: `avx512`, `avx2`, `neon`, `generic` или `all` |
-| `-n` | 4096 | Размер вектора |
-| `-sec` | 1.0 | Время замера каждой операции (секунды) |
-| `-json` | false | Вывод в JSON |
-
-**Примеры:**
-
-```bash
-# Все операции, все доступные уровни
-go run ./cmd/vecbench
-
-# Только dot и axpy, вектор 8192
-go run ./cmd/vecbench -ops dot,axpy -n 8192
-
-# Точный замер 2 секунды, только NEON
-go run ./cmd/vecbench -lvl neon -sec 2
-
-# JSON для обработки скриптом
-go run ./cmd/vecbench -json | jq '.[] | select(.op=="dot")'
-
-# Сравнить конкретные уровни
-go run ./cmd/vecbench -ops dot -lvl avx2,generic -n 4096 -sec 2
-```
-
-Пример вывода на Apple M-series (ARM64 / NEON):
-
-```
-goqwen vecbench  arch=arm64  os=darwin  GOMAXPROCS=8
-доступные уровни: neon, generic  активный: neon
-
-операция     уровень         N        Мop/с       ГБ/с      нс/op
-------------------------------------------------------------------
-dot          neon         4096         2.78     91.00      360.1
-axpy         neon         4096         3.69    181.15      271.3
-matvec       neon         4096         0.00     91.05  1474178.1
-q8           neon         4096         0.50     10.34     2006.4
-rmsnorm      neon         4096         0.60     29.27     1679.4
-rope         neon         4096         0.81     26.52     1235.5
-dot          generic      4096         0.51     16.85     1944.2
-...
-```
-
----
-
-## GPU-ускорение через llama.cpp
-
-По умолчанию библиотека работает на чистом Go (CPU NEON/AVX). Для GPU-инференса
-подключается бэкенд llama.cpp — он берёт вычисления на себя, API не меняется.
-
-### Поддерживаемые платформы
-
-| Платформа | Ускоритель | Что нужно |
-|---|---|---|
-| macOS (Apple Silicon) | Metal GPU | Xcode Command Line Tools |
-| macOS (Intel) | Metal GPU | Xcode Command Line Tools |
-| Linux | CUDA (NVIDIA) | CUDA Toolkit |
-| Linux | Vulkan (AMD / Intel) | Vulkan SDK |
-| Linux / Windows | CPU (AVX2/AVX-512) | только C++ компилятор |
-
-### Шаг 1 — собрать библиотеки llama.cpp
-
-Выполнить один раз на каждой целевой платформе:
-
-```bash
-# macOS (Metal GPU включён автоматически)
-./scripts/build_llama_libs.sh
-
-# Linux с CUDA
-LLAMA_CUDA=ON ./scripts/build_llama_libs.sh
-
-# Linux с Vulkan
-LLAMA_VULKAN=ON ./scripts/build_llama_libs.sh
-```
-
-Результат — набор `.a` файлов в `internal/llamacpp/libs/<GOOS>_<GOARCH>/`.
-Эти файлы коммитятся в репозиторий: пользователи библиотеки собирают проект
-без cmake и без установки llama.cpp.
-
-### Шаг 2 — собрать приложение
-
-```bash
-# С GPU через llama.cpp
-CGO_ENABLED=1 go build -tags llamacpp .
-
-# Без GPU (чистый Go, все платформы, без CGo)
-go build .
-```
-
-При запуске в stderr выводится активный бэкенд:
-
-```
-goqwen: бэкенд llama.cpp (GPU/CPU), ctx=8192
-# или
-goqwen: бэкенд чистый Go (CPU NEON), ctx=8192
-```
-
-### Пример кода
-
-Код приложения не меняется — бэкенд выбирается только флагом при сборке:
-
-```go
-model, err := goqwen.Load(path, &goqwen.Options{
-    ContextSize: 8192,
-    // Verbose: true, // показать логи GPU: компиляцию Metal-шейдеров,
-    //                // распределение слоёв по устройствам и т.д.
-})
-defer model.Close()
-
-chat := model.NewChat(nil)
-defer chat.Close() // освобождает KV-кэш GPU для этого диалога
-
-resp, _ := chat.Send(ctx, "Привет!")
-fmt.Println(resp.Content)
-```
-
-Каждый `Chat` получает **собственный** KV-кэш на GPU — несколько параллельных
-диалогов (например, планировщик + исполнитель в агентских сценариях) не мешают
-друг другу.
-
-### Управление логами
-
-Внутренние логи llama.cpp (компиляция Metal-шейдеров, `sched_reserve`,
-`ggml_metal_library_compile_pipeline` и т.д.) по умолчанию подавлены.
-
-```go
-// Включить логи для отладки GPU (до вызова Load):
-model, err := goqwen.Load(path, &goqwen.Options{
-    Verbose: true,
-})
-
-// Переключить после загрузки не нужно — Verbose действует на весь процесс.
-```
-
-### Производительность (Apple M1 Pro, Qwen-7B Q4_K)
-
-| Операция | CPU NEON | GPU (Metal) | Ускорение |
-|---|---|---|---|
-| matmul F32 4096×4096 | ~1 300 мкс | ~660 мкс | **2×** |
-| matmul Q8_0 4096×11008 | ~3 500 мкс | ~380 мкс | **9×** |
-| matmul Q4_K 4096×11008 | ~3 200 мкс | ~640 мкс | **5×** |
-
----
-
-## Скачивание моделей
-
-Модели скачиваются с Hugging Face автоматически при первом запуске:
-
-```go
-path, err := goqwen.Models.Download(ctx, goqwen.Qwen25_7B, goqwen.Q4_K_M, &goqwen.DownloadOptions{
-    Dir: "/path/to/models", // куда сохранять (по умолчанию — $HOME/.cache/goqwen)
-    Progress: func(p goqwen.DownloadProgress) {
-        fmt.Fprintf(os.Stderr, "\r%s: %.1f%%", p.File, 100*float64(p.Done)/float64(p.Total))
-    },
+chat := model.NewChat(&goqwen.ChatOptions{
+    Sampling: &s,          // goqwen.Greedy() — детерминированный ответ
+    Thinking: true,        // режим рассуждений Qwen3 → resp.Reasoning
 })
 ```
 
-Или сразу загрузить в одну строку:
+`Response` содержит `Content`, `Reasoning`, `ToolCalls`, `Executed`, `FinishReason` (`stop` / `length` / `tool_calls`), `Usage` и `Elapsed`.
+Когда история перестаёт помещаться в окно контекста, самые старые реплики отбрасываются.
+`Model` потокобезопасна: из одной модели можно создавать много независимых `Chat`.
 
-```go
-model, err := goqwen.LoadFromCatalog(ctx, goqwen.Qwen25_15B, goqwen.Q8_0, nil, nil)
+## Пакет `vec`: оптимизация под железо
+
+Вся арифметика (скалярное произведение, axpy, умножение квантованной строки на вектор, RMSNorm, softmax, RoPE, распаковка квантованных форматов) лежит в `vec/`. Реализация выбирается при старте:
+
+| Платформа | Реализация | Как выбирается |
+|---|---|---|
+| amd64 | AVX-512F | CPUID + XGETBV во время выполнения |
+| amd64 | AVX2 + FMA + F16C | CPUID + XGETBV во время выполнения |
+| arm64 | NEON | всегда (обязательная часть ARMv8) |
+| остальные | чистый Go | — |
+
+Ассемблер — штатный ассемблер Go (файлы `kernels_*.s`), определение возможностей процессора написано в самом пакете.
+`vec.Level()` показывает активный набор, `vec.SetLevel("generic")` переключает его принудительно (для отладки и замеров).
+
+Замеры на одном ядре Xeon (скалярное произведение 4096 элементов): чистый Go — 1136 нс, AVX2 — 135 нс, AVX-512 — 89 нс.
+
+## Скорость и память
+
+- Память ≈ размер файла модели + KV-кэш (растёт вместе с диалогом).
+- Самый быстрый формат на x86 — **Q8_0**: для него есть прямое SIMD-ядро. Qwen2.5-0.5B Q8_0 даёт около 14 токенов/с на одном ядре; вычисления распараллелены по потокам.
+- Остальные квантованные форматы (Q4_K_M и т.д.) распаковываются построчно обычным Go-кодом и работают в несколько раз медленнее. `Options.ExpandWeights` распаковывает веса один раз при загрузке: скорость близка к Q8_0, но памяти нужно 4 байта на параметр.
+- На arm64 прямого ядра для Q8_0 нет: строка распаковывается, затем перемножается через NEON.
+
+## Что проверено
+
+- Логиты совпадают с llama.cpp (Qwen2.5 и Qwen3; на модели fp16 расхождение ≤ 0.023 при диапазоне ~30), одинаково на AVX-512, AVX2 и чистом Go.
+- Токенизатор совпал с эталонным токенизатором Hugging Face на 437 строках (кириллица, CJK, эмодзи, код, пробелы).
+- Распаковка всех форматов квантования побитно совпала с эталонной реализацией из пакета `gguf`.
+- `go test ./...`; сквозной тест на модели: `GOQWEN_TEST_MODEL=/path/model.gguf go test -run Model`.
+
+## Ограничения
+
+- NEON-ядра для arm64 собираются и проходят `go vet`, но на реальном ARM-процессоре не запускались.
+- Нет NFC-нормализации Unicode в токенизаторе (в стандартной библиотеке её нет); на обычном тексте это не влияет.
+- Не поддерживаются MoE-модели (Qwen3-30B-A3B и т.п.), мультимодальные (VL) и форматы квантования IQ*.
+- Промпт вычисляется по одному токену, без пакетной обработки и без GPU.
+
+## Консольная утилита
+
+```
+go run ./cmd/qwen -list
+go run ./cmd/qwen -model qwen2.5-1.5b-instruct -quant q8_0
+go run ./cmd/qwen -file ./model.gguf -p "Привет" -temp 0
 ```
 
----
+## Структура
 
-## Требования к памяти (ориентировочно)
-
-| Модель | Q4_K_M | Q8_0 | F16 |
-|---|---|---|---|
-| 0.5B | ~0.5 ГБ | ~0.8 ГБ | ~1.3 ГБ |
-| 1.5B | ~1.1 ГБ | ~1.9 ГБ | ~3.5 ГБ |
-| 7B | ~4.4 ГБ | ~7.7 ГБ | ~15 ГБ |
-| 14B | ~8.5 ГБ | ~15 ГБ | ~29 ГБ |
-| 32B | ~19 ГБ | ~34 ГБ | ~65 ГБ |
+```
+qwen.go, chat.go, tools.go, template.go, sampler.go   публичный API
+catalog.go, catalog_data.go, download.go               каталог моделей и загрузка
+vec/                                                   векторные вычисления + SIMD
+internal/gguf, internal/tokenizer, internal/nn         формат файла, BPE, трансформер
+cmd/qwen, examples/                                    утилита и примеры
+```
