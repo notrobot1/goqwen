@@ -19,9 +19,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"os"
 	"runtime"
 
 	"github.com/notrobot1/goqwen/goqwen/internal/gguf"
+	"github.com/notrobot1/goqwen/goqwen/internal/llamacpp"
 	"github.com/notrobot1/goqwen/goqwen/internal/nn"
 	"github.com/notrobot1/goqwen/goqwen/internal/tokenizer"
 	"github.com/notrobot1/goqwen/goqwen/vec"
@@ -41,6 +44,9 @@ type Options struct {
 	ExpandWeights bool
 	// Progress вызывается при загрузке весов (может быть nil).
 	Progress func(done, total int)
+	// Verbose включает внутренние логи llama.cpp (Metal компиляция шейдеров,
+	// распределение слоёв по GPU и т.д.). По умолчанию выключено.
+	Verbose bool
 }
 
 // Info — сведения о загруженной модели.
@@ -63,6 +69,7 @@ type Info struct {
 // создавать сколько угодно независимых диалогов (Chat).
 type Model struct {
 	net  *nn.Model
+	llm  *llamacpp.Model // llama.cpp backend (nil = чистый Go)
 	tok  *tokenizer.Tokenizer
 	ctx  int
 	stop map[int]bool // токены конца ответа
@@ -103,13 +110,28 @@ func Load(path string, opts *Options) (*Model, error) {
 		return nil, errors.New("goqwen: размер словаря не совпадает с размером матрицы эмбеддингов")
 	}
 
-	m := &Model{net: net, tok: tokenizer.New(tokens, types, merges), stop: map[int]bool{}}
-	m.ctx = o.ContextSize
-	if m.ctx <= 0 {
-		m.ctx = 4096
+	// Вычисляем размер контекста до создания модели.
+	ctxSize := o.ContextSize
+	if ctxSize <= 0 {
+		ctxSize = 4096
 	}
-	if m.ctx > net.CtxTrain {
-		m.ctx = net.CtxTrain
+	if ctxSize > net.CtxTrain {
+		ctxSize = net.CtxTrain
+	}
+
+	m := &Model{net: net, tok: tokenizer.New(tokens, types, merges), stop: map[int]bool{}, ctx: ctxSize}
+
+	// Настраиваем verbosity до загрузки — чтобы подавить логи инициализации.
+	llamacpp.SetVerbose(o.Verbose)
+
+	// Пробуем подключить llama.cpp backend (активен только с -tags llamacpp).
+	// Он берёт инференс на себя (CPU + Metal/CUDA/Vulkan), токенизатор остаётся Go.
+	// При ошибке — молча откатываемся на чистый Go.
+	if llm, lerr := llamacpp.Load(path, ctxSize, o.Threads); lerr == nil {
+		m.llm = llm
+		fmt.Fprintf(os.Stderr, "goqwen: бэкенд llama.cpp (GPU/CPU), ctx=%d\n", ctxSize)
+	} else {
+		fmt.Fprintf(os.Stderr, "goqwen: бэкенд чистый Go (CPU NEON), ctx=%d\n", ctxSize)
 	}
 
 	for _, t := range []string{"<|im_end|>", "<|endoftext|>"} {
@@ -141,6 +163,15 @@ func LoadFromCatalog(ctx context.Context, id string, q Quant, opts *Options, dl 
 	return Load(path, opts)
 }
 
+// Close останавливает фоновые воркеры пула и освобождает GPU-ресурсы.
+// После вызова модель нельзя использовать.
+func (m *Model) Close() {
+	if m.llm != nil {
+		m.llm.Free()
+	}
+	m.net.Pool.Close()
+}
+
 // Info возвращает сведения о модели.
 func (m *Model) Info() Info {
 	n := m.net
@@ -158,6 +189,65 @@ func (m *Model) Tokenize(text string) []int { return m.tok.Encode(text, true) }
 
 // Detokenize собирает текст из токенов.
 func (m *Model) Detokenize(tokens []int) string { return m.tok.Decode(tokens) }
+
+// Embed возвращает вектор эмбеддинга для текста. Вектор L2-нормирован.
+// Предназначен для моделей Qwen3-Embedding; на генеративных моделях
+// технически работает, но смысла не имеет.
+//
+// Для задач поиска Qwen3-Embedding ожидает инструкцию перед запросом:
+//
+//	vec, _ := model.Embed(ctx, "Instruct: Retrieve relevant passages\nQuery: "+query)
+//
+// Для индексируемых документов достаточно чистого текста.
+func (m *Model) Embed(ctx context.Context, text string) ([]float32, error) {
+	tokens := m.tok.Encode(text, true)
+	// Добавляем EOS-токен — его скрытое состояние используется как эмбеддинг (EOS pooling).
+	if id, ok := m.tok.ID("<|endoftext|>"); ok {
+		tokens = append(tokens, id)
+	} else if id, ok := m.tok.ID("<|im_end|>"); ok {
+		tokens = append(tokens, id)
+	}
+	if len(tokens) == 0 {
+		return nil, errors.New("goqwen: пустой текст")
+	}
+	if len(tokens) >= m.ctx {
+		return nil, ErrContextOverflow
+	}
+
+	state := m.net.NewState(m.ctx)
+	for _, tok := range tokens[:len(tokens)-1] {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+		if _, err := state.Eval(tok, false); err != nil {
+			return nil, fmt.Errorf("goqwen: embed: %w", err)
+		}
+	}
+
+	emb, err := state.EvalEmbed(tokens[len(tokens)-1])
+	if err != nil {
+		return nil, fmt.Errorf("goqwen: embed: %w", err)
+	}
+
+	l2Normalize(emb)
+	return emb, nil
+}
+
+func l2Normalize(v []float32) {
+	var sum float64
+	for _, x := range v {
+		sum += float64(x) * float64(x)
+	}
+	if sum == 0 {
+		return
+	}
+	inv := float32(1 / math.Sqrt(sum))
+	for i := range v {
+		v[i] *= inv
+	}
+}
 
 // Ask — самый короткий путь: один вопрос, один ответ, без истории.
 func (m *Model) Ask(ctx context.Context, prompt string) (string, error) {
