@@ -142,6 +142,10 @@ func (c *Context) Decode(token int32, pos int) ([]float32, error) {
 		return nil, fmt.Errorf("llamacpp: llama_decode вернул %d", ret)
 	}
 	logits := C.llama_get_logits(c.ctx)
+	if logits == nil {
+		// embedding-контекст (embeddings=true): логиты не вычисляются.
+		return nil, nil
+	}
 	return unsafe.Slice((*float32)(unsafe.Pointer(logits)), c.m.nVocab), nil
 }
 
