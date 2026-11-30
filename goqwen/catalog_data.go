@@ -320,11 +320,10 @@ var catalogData = []ModelInfo{
 		},
 	},
 	{
-		ID: Qwen3Rerank_4B, Family: "Qwen3-Reranker", Parameters: "4B", Repo: "Qwen/Qwen3-Reranker-4B-GGUF",
+		ID: Qwen3Rerank_4B, Family: "Qwen3-Reranker", Parameters: "4B", Repo: "sinjab/Qwen3-Reranker-4B-Q4_K_M-GGUF",
 		Thinking: true, Description: "Qwen3-Reranker 4B — кросс-энкодер для ранжирования результатов поиска",
 		Variants: []Variant{
 			{Quant: Q4KM, Size: 2497280256, Files: []string{"Qwen3-Reranker-4B-Q4_K_M.gguf"}},
-			{Quant: Q8_0, Size: 4280404704, Files: []string{"Qwen3-Reranker-4B-Q8_0.gguf"}},
 		},
 	},
 	{
