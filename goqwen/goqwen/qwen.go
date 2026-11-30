@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 
@@ -214,4 +215,176 @@ func (m *Model) Complete(ctx context.Context, prompt string, s *Sampling, onText
 		return "", err
 	}
 	return out.raw, nil
+}
+
+// Embed возвращает вектор эмбеддинга для текста. Вектор L2-нормирован.
+// Предназначен для моделей Qwen3-Embedding; на генеративных моделях
+// технически работает, но смысла не имеет.
+//
+// Для задач поиска Qwen3-Embedding ожидает инструкцию перед запросом:
+//
+//	vec, _ := model.Embed(ctx, "Instruct: Retrieve relevant passages\nQuery: "+query)
+//
+// Для индексируемых документов достаточно чистого текста.
+func (m *Model) Embed(ctx context.Context, text string) ([]float32, error) {
+	tokens := m.tok.Encode(text, true)
+	// Добавляем EOS-токен — его скрытое состояние используется как эмбеддинг (EOS pooling).
+	if id, ok := m.tok.ID("<|endoftext|>"); ok {
+		tokens = append(tokens, id)
+	} else if id, ok := m.tok.ID("<|im_end|>"); ok {
+		tokens = append(tokens, id)
+	}
+	if len(tokens) == 0 {
+		return nil, errors.New("goqwen: пустой текст")
+	}
+	if len(tokens) >= m.ctx {
+		return nil, ErrContextOverflow
+	}
+
+	// GPU-путь: используем llamacpp с embedding-контекстом.
+	if m.llm != nil {
+		if embCtx, err := m.llm.NewEmbeddingContext(); err == nil {
+			defer embCtx.Free()
+			for i, tok := range tokens {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				default:
+				}
+				if _, err := embCtx.Decode(int32(tok), i); err != nil {
+					return nil, fmt.Errorf("goqwen: embed (gpu): %w", err)
+				}
+			}
+			// Сначала пробуем llama_get_embeddings_seq — работает для моделей
+			// с pooling_type != NONE (Qwen3-Embedding: LAST-пулинг).
+			// Fallback: llama_get_embeddings_ith — для pooling_type == NONE.
+			raw := embCtx.GetEmbeddingSeq(0)
+			if raw == nil {
+				raw = embCtx.GetEmbedding(0)
+			}
+			if raw != nil {
+				emb := make([]float32, len(raw))
+				copy(emb, raw)
+				l2Normalize(emb)
+				return emb, nil
+			}
+		}
+	}
+
+	// CPU-путь (чистый Go).
+	state := m.net.NewState(m.ctx)
+	for _, tok := range tokens[:len(tokens)-1] {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+		if _, err := state.Eval(tok, false); err != nil {
+			return nil, fmt.Errorf("goqwen: embed: %w", err)
+		}
+	}
+	emb, err := state.EvalEmbed(tokens[len(tokens)-1])
+	if err != nil {
+		return nil, fmt.Errorf("goqwen: embed: %w", err)
+	}
+	l2Normalize(emb)
+	return emb, nil
+}
+
+// rerankSystemPrompt — системный промпт Qwen3-Reranker (официальный).
+const rerankSystemPrompt = "Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\"."
+
+// Rerank оценивает релевантность документа запросу и возвращает оценку [0, 1].
+// Метод рассчитан на модели Qwen3-Reranker.
+func (m *Model) Rerank(ctx context.Context, task, query, document string) (float32, error) {
+	if task == "" {
+		task = "Given a web search query, retrieve relevant passages that answer the query"
+	}
+
+	type promptBuilder struct{ s string }
+	pb := &promptBuilder{}
+	add := func(s string) { pb.s += s }
+
+	add("<|im_start|>system\n" + rerankSystemPrompt + "<|im_end|>\n")
+	add("<|im_start|>user\n")
+	add("<Instruct>: " + task + "\n")
+	add("<Query>: " + query + "\n")
+	add("<Document>: " + document + "\n")
+	add("<|im_end|>\n")
+	add("<|im_start|>assistant\n<think>\n\n</think>\n")
+
+	tokens := m.tok.Encode(pb.s, true)
+	if len(tokens) == 0 {
+		return 0, errors.New("goqwen: пустой промпт rerank")
+	}
+	if len(tokens) >= m.ctx {
+		return 0, ErrContextOverflow
+	}
+
+	yesID, hasYes := m.tok.ID("yes")
+	noID, hasNo := m.tok.ID("no")
+	if !hasYes || !hasNo {
+		return 0, errors.New("goqwen: токены yes/no не найдены в словаре")
+	}
+
+	rerankScore := func(logits []float32) float32 {
+		return float32(1 / (1 + math.Exp(-float64(logits[yesID]-logits[noID]))))
+	}
+
+	// GPU-путь.
+	if m.llm != nil {
+		if rrCtx, err := m.llm.NewContext(); err == nil {
+			defer rrCtx.Free()
+			var logits []float32
+			for i, tok := range tokens {
+				select {
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				default:
+				}
+				l, err := rrCtx.Decode(int32(tok), i)
+				if err != nil {
+					return 0, fmt.Errorf("goqwen: rerank (gpu): %w", err)
+				}
+				logits = l
+			}
+			if logits != nil {
+				return rerankScore(logits), nil
+			}
+		}
+	}
+
+	// CPU-путь.
+	state := m.net.NewState(m.ctx)
+	var logits []float32
+	for _, tok := range tokens {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		default:
+		}
+		l, err := state.Eval(tok, true)
+		if err != nil {
+			return 0, fmt.Errorf("goqwen: rerank: %w", err)
+		}
+		logits = l
+	}
+	if logits == nil {
+		return 0, errors.New("goqwen: rerank: нет логитов")
+	}
+	return rerankScore(logits), nil
+}
+
+func l2Normalize(v []float32) {
+	var sum float64
+	for _, x := range v {
+		sum += float64(x) * float64(x)
+	}
+	if sum == 0 {
+		return
+	}
+	inv := float32(1 / math.Sqrt(sum))
+	for i := range v {
+		v[i] *= inv
+	}
 }

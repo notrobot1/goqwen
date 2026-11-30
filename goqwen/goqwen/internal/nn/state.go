@@ -194,3 +194,16 @@ func (s *State) Eval(token int, wantLogits bool) ([]float32, error) {
 	m.Out.MulVec(pool, s.logits, s.h, s.scratch)
 	return s.logits, nil
 }
+
+// EvalEmbed обрабатывает токен и возвращает нормированное скрытое состояние
+// (после выходного RMSNorm). Используется для получения эмбеддингов текста
+// (например, для Qwen3-Embedding). Срез принадлежит вызывающей стороне.
+func (s *State) EvalEmbed(token int) ([]float32, error) {
+	if _, err := s.Eval(token, false); err != nil {
+		return nil, err
+	}
+	vec.RMSNorm(s.h, s.x, s.m.OutNorm, s.m.Eps)
+	out := make([]float32, s.m.Dim)
+	copy(out, s.h)
+	return out, nil
+}

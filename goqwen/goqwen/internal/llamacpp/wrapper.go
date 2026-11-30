@@ -145,6 +145,50 @@ func (c *Context) Decode(token int32, pos int) ([]float32, error) {
 	return unsafe.Slice((*float32)(unsafe.Pointer(logits)), c.m.nVocab), nil
 }
 
+// NewEmbeddingContext создаёт контекст для извлечения эмбеддингов.
+// Параметр embeddings=true заставляет llama.cpp сохранять скрытые состояния.
+func (m *Model) NewEmbeddingContext() (*Context, error) {
+	cp := C.llama_context_default_params()
+	if m.ctxSize > 0 {
+		cp.n_ctx = C.uint32_t(m.ctxSize)
+	}
+	if m.threads > 0 {
+		cp.n_threads = C.int32_t(m.threads)
+		cp.n_threads_batch = C.int32_t(m.threads)
+	}
+	cp.embeddings = C.bool(true)
+	ctx := C.llama_init_from_model(m.model, cp)
+	if ctx == nil {
+		return nil, errors.New("llamacpp: не удалось создать embedding-контекст")
+	}
+	return &Context{m: m, ctx: ctx}, nil
+}
+
+// GetEmbedding возвращает скрытое состояние i-го токена из последнего батча.
+// Работает только при pooling_type == NONE; возвращает nil для моделей с пулингом.
+// Срез принадлежит llamacpp и действителен до следующего Decode.
+func (c *Context) GetEmbedding(i int32) []float32 {
+	embd := C.llama_get_embeddings_ith(c.ctx, C.int32_t(i))
+	if embd == nil {
+		return nil
+	}
+	n := int(C.llama_model_n_embd(c.m.model))
+	return unsafe.Slice((*float32)(unsafe.Pointer(embd)), n)
+}
+
+// GetEmbeddingSeq возвращает пулинговый вектор последовательности seqID.
+// Используется для моделей с pooling_type != NONE (Qwen3-Embedding: LAST-пулинг).
+// Возвращает nil при pooling_type == NONE или ошибке.
+// Срез принадлежит llamacpp и действителен до следующего Decode.
+func (c *Context) GetEmbeddingSeq(seqID int32) []float32 {
+	embd := C.llama_get_embeddings_seq(c.ctx, C.llama_seq_id(seqID))
+	if embd == nil {
+		return nil
+	}
+	n := int(C.llama_model_n_embd(c.m.model))
+	return unsafe.Slice((*float32)(unsafe.Pointer(embd)), n)
+}
+
 // ClearKVCache удаляет из KV-кэша все позиции начиная с fromPos.
 func (c *Context) ClearKVCache(seqID, fromPos int) {
 	C.llama_memory_seq_rm(C.llama_get_memory(c.ctx),
