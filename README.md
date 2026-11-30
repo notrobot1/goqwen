@@ -4,6 +4,8 @@
 
 Поддерживаются Qwen2.5, Qwen2.5-Coder и Qwen3. Модели читаются из файлов GGUF. Векторная арифметика автоматически выбирает лучшее ядро под процессор: AVX-512, AVX2+FMA, NEON или переносимый Go.
 
+Опционально: GPU-ускорение через **llama.cpp** (Metal на Apple Silicon, CUDA на NVIDIA, Vulkan на AMD/Intel) — подключается одним флагом при сборке, без изменений в коде.
+
 ---
 
 ## Установка
@@ -109,6 +111,7 @@ model, err := goqwen.Load(path, &goqwen.Options{
     Threads:       8,     // число потоков (0 — по числу ядер)
     ContextSize:   8192,  // окно контекста в токенах (0 — 4096)
     ExpandWeights: true,  // распаковать веса в float32: быстрее, но больше RAM
+    Verbose:       false, // показывать внутренние логи llama.cpp (по умолчанию false)
     Progress: func(done, total int) {
         fmt.Printf("\rзагрузка: %d / %d МБ", done/1e6, total/1e6)
     },
@@ -134,6 +137,7 @@ Chat сохраняет историю сообщений автоматичес
 chat := model.NewChat(&goqwen.ChatOptions{
     System: "Ты — полезный ассистент. Отвечай кратко.",
 })
+defer chat.Close() // освобождает KV-кэш (важно при GPU-бэкенде)
 
 resp, _ := chat.Send(ctx, "Назови столицу Франции.")
 fmt.Println(resp.Content) // Париж
@@ -340,6 +344,7 @@ go install github.com/notrobot1/goqwen/goqwen/cmd/qwen@latest
 | `-max` | 2048 | Максимум токенов в ответе |
 | `-think` | false | Режим рассуждений (Qwen3) |
 | `-expand` | false | Распаковать веса в float32 |
+| `-verbose` | false | Показывать внутренние логи llama.cpp |
 
 **Примеры:**
 
@@ -424,6 +429,105 @@ rope         neon         4096         0.81     26.52     1235.5
 dot          generic      4096         0.51     16.85     1944.2
 ...
 ```
+
+---
+
+## GPU-ускорение через llama.cpp
+
+По умолчанию библиотека работает на чистом Go (CPU NEON/AVX). Для GPU-инференса
+подключается бэкенд llama.cpp — он берёт вычисления на себя, API не меняется.
+
+### Поддерживаемые платформы
+
+| Платформа | Ускоритель | Что нужно |
+|---|---|---|
+| macOS (Apple Silicon) | Metal GPU | Xcode Command Line Tools |
+| macOS (Intel) | Metal GPU | Xcode Command Line Tools |
+| Linux | CUDA (NVIDIA) | CUDA Toolkit |
+| Linux | Vulkan (AMD / Intel) | Vulkan SDK |
+| Linux / Windows | CPU (AVX2/AVX-512) | только C++ компилятор |
+
+### Шаг 1 — собрать библиотеки llama.cpp
+
+Выполнить один раз на каждой целевой платформе:
+
+```bash
+# macOS (Metal GPU включён автоматически)
+./scripts/build_llama_libs.sh
+
+# Linux с CUDA
+LLAMA_CUDA=ON ./scripts/build_llama_libs.sh
+
+# Linux с Vulkan
+LLAMA_VULKAN=ON ./scripts/build_llama_libs.sh
+```
+
+Результат — набор `.a` файлов в `internal/llamacpp/libs/<GOOS>_<GOARCH>/`.
+Эти файлы коммитятся в репозиторий: пользователи библиотеки собирают проект
+без cmake и без установки llama.cpp.
+
+### Шаг 2 — собрать приложение
+
+```bash
+# С GPU через llama.cpp
+CGO_ENABLED=1 go build -tags llamacpp .
+
+# Без GPU (чистый Go, все платформы, без CGo)
+go build .
+```
+
+При запуске в stderr выводится активный бэкенд:
+
+```
+goqwen: бэкенд llama.cpp (GPU/CPU), ctx=8192
+# или
+goqwen: бэкенд чистый Go (CPU NEON), ctx=8192
+```
+
+### Пример кода
+
+Код приложения не меняется — бэкенд выбирается только флагом при сборке:
+
+```go
+model, err := goqwen.Load(path, &goqwen.Options{
+    ContextSize: 8192,
+    // Verbose: true, // показать логи GPU: компиляцию Metal-шейдеров,
+    //                // распределение слоёв по устройствам и т.д.
+})
+defer model.Close()
+
+chat := model.NewChat(nil)
+defer chat.Close() // освобождает KV-кэш GPU для этого диалога
+
+resp, _ := chat.Send(ctx, "Привет!")
+fmt.Println(resp.Content)
+```
+
+Каждый `Chat` получает **собственный** KV-кэш на GPU — несколько параллельных
+диалогов (например, планировщик + исполнитель в агентских сценариях) не мешают
+друг другу.
+
+### Управление логами
+
+Внутренние логи llama.cpp (компиляция Metal-шейдеров, `sched_reserve`,
+`ggml_metal_library_compile_pipeline` и т.д.) по умолчанию подавлены.
+
+```go
+// Включить логи для отладки GPU (до вызова Load):
+model, err := goqwen.Load(path, &goqwen.Options{
+    Verbose: true,
+})
+
+// Переключить после загрузки не нужно — Verbose действует на весь процесс.
+```
+
+### Производительность (Apple M1 Pro, Qwen-7B Q4_K)
+
+| Операция | CPU NEON | GPU (Metal) | Ускорение |
+|---|---|---|---|
+| matmul F32 4096×4096 | ~1 300 мкс | ~660 мкс | **2×** |
+| matmul Q8_0 4096×11008 | ~3 500 мкс | ~380 мкс | **9×** |
+| matmul Q4_K 4096×11008 | ~3 200 мкс | ~640 мкс | **5×** |
 
 ---
 
